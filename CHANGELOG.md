@@ -47,6 +47,11 @@ and release versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - Accept the legacy `beta_tolerance` SMC argument with a `DeprecationWarning`.
   It has no effect with the Sequince backend.
 
+### Fixed
+
+- Reject periodic parameter configurations without finite prior bounds instead
+  of silently omitting periodic wrapping in the Sequince transform helper.
+
 ## [0.1.0] - 2026-08-03
 
 This is the first stable release of Aspire. See the prerelease entries below
