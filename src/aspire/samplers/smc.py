@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from array_api_compat import array_namespace, device
 from sequince import make_standard_bayesian_smc
+from sequince.checkpoint import SMCCheckpoint
 from sequince.posterior import draw_additional_samples
 from sequince.utils.random import resolve_rng
 
@@ -237,7 +238,8 @@ class SMCSampler(Sampler):
             the checkpoint cadence. May be used alongside file checkpointing.
         checkpoint_every : int or None, optional
             Number of sampler iterations between checkpoints. None uses one
-            when a checkpoint file or callback is configured.
+            when a checkpoint file or callback is configured. The final
+            iteration is also checkpointed.
         checkpoint_file_path : str, pathlib.Path or None, optional
             Checkpoint destination. ``.h5``/``.hdf5`` selects HDF5;
             ``.pkl``/``.pickle`` selects Sequince's native pickle format.
@@ -322,6 +324,9 @@ class SMCSampler(Sampler):
                 return target_ess_ratio(temperature)
             return target_ess_ratio
 
+        checkpoint_writers = self._checkpoint_writers(
+            checkpoint_file_path, checkpoint_every, checkpoint_callback
+        )
         smc, posterior, metadata = make_standard_bayesian_smc(
             self._log_prior_array,
             self._log_likelihood_array,
@@ -336,11 +341,7 @@ class SMCSampler(Sampler):
             mutation_kwargs=mutation_kwargs,
             particle_transform=self._particle_transform(),
             callbacks=callbacks,
-            checkpoint_writers=self._checkpoint_writers(
-                checkpoint_file_path,
-                checkpoint_every,
-                checkpoint_callback,
-            ),
+            checkpoint_writers=checkpoint_writers,
         )
 
         if resume_from is None:
@@ -358,6 +359,26 @@ class SMCSampler(Sampler):
                 runtime=runtime,
                 num_steps=max_n_steps if adaptive else n_steps,
             )
+
+        final_writers = [
+            writer
+            for writer in checkpoint_writers
+            if not writer.is_due(result.context.t + 1)
+        ]
+        if final_writers:
+            checkpoint = SMCCheckpoint.from_runtime(
+                result.final_state,
+                result.context,
+                result,
+                smc.config.steps,
+                rng,
+                detach=any(
+                    writer.requires_detached_checkpoint
+                    for writer in final_writers
+                ),
+            )
+            for writer in final_writers:
+                writer.write(checkpoint)
 
         self.result = result
         sample_history = (

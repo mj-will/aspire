@@ -205,7 +205,8 @@ Use the following methods to persist and later resume work:
 Samplers also accept native Sequince iteration callbacks through ``callbacks``.
 Each callback receives ``(state, context, result)`` after an iteration. A
 ``checkpoint_callback`` instead receives a committed
-``sequince.checkpoint.SMCCheckpoint`` at the ``checkpoint_every`` cadence.
+``sequince.checkpoint.SMCCheckpoint`` at the ``checkpoint_every`` cadence and
+after the last iteration.
 
 Together these utilities support iterative workflows where you continuously
 refine the proposal distribution, reuse expensive likelihood evaluations, and

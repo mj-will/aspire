@@ -14,9 +14,11 @@ Saving checkpoints while sampling
 
 - Pass ``checkpoint_path`` to :py:meth:`aspire.Aspire.sample_posterior`
   to write checkpoints as the sampler runs. Use ``checkpoint_every`` to control
-  frequency. Use ``.h5``/``.hdf5`` for HDF5 or ``.pkl``/``.pickle`` for a native
+  frequency. SMC also checkpoints at the last iteration, even if it falls
+  between scheduled writes. Standalone MCMC checkpoints at the end of each
+  chain block. Use ``.h5``/``.hdf5`` for HDF5 or ``.pkl``/``.pickle`` for a native
   Sequince pickle checkpoint. ``checkpoint_save_config`` controls Aspire metadata
-  in HDF5 files; pickle files contain sampler state only.
+  in HDF5 files. Pickle files contain sampler state only.
 - For a convenience wrapper, wrap your sampling in
   ``with aspire.auto_checkpoint("run.h5", every=1): ...``. Inside the context,
   ``sample_posterior`` will default to checkpointing to that file, and the config/flow

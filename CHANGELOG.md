@@ -54,6 +54,7 @@ and release versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - Preserve particle precision in likelihood and prior callbacks so evaluations
   used for sampling and evidence correspond to the stored particles.
 - Restore saved sampler and mutation options when resuming from HDF5.
+- Write runtime checkpoints after the final iteration.
 
 ## [0.1.0] - 2026-08-03
 

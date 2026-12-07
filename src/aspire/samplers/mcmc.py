@@ -83,11 +83,11 @@ class MCMCSampler(Sampler):
             Native Sequince callbacks receiving ``(state, context, result)``
             after each iteration. May return an updated context or None.
         checkpoint_callback : callable or None, optional
-            Callback receiving a committed ``SMCCheckpoint`` at the configured
-            cadence. Sequince uses the same checkpoint type for SMC and MCMC.
+            Callback receiving a committed ``SMCCheckpoint`` when the MCMC
+            block finishes. Sequince uses the same type for SMC and MCMC.
         checkpoint_every : int or None, optional
-            Number of iterations between checkpoints. None uses one when
-            a checkpoint destination or callback is configured.
+            Cadence for checkpointing. Standalone MCMC runs one block per
+            call, so a checkpoint is written at the end of each block.
         checkpoint_file_path : str, pathlib.Path or None, optional
             HDF5 (``.h5``/``.hdf5``) or pickle (``.pkl``/``.pickle``)
             checkpoint destination. None disables file checkpointing.
@@ -128,6 +128,12 @@ class MCMCSampler(Sampler):
         if progress is not None and self.mutation == "emcee":
             mutation_kwargs.setdefault("run_kwargs", {})["progress"] = progress
 
+        checkpoint_writers = self._checkpoint_writers(
+            checkpoint_file_path, checkpoint_every, checkpoint_callback
+        )
+        # Sequince runs the entire chain as one runner iteration.
+        for writer in checkpoint_writers:
+            writer.every = 1
         mcmc = make_mcmc(
             self._log_posterior_array,
             mutation=self.mutation,
@@ -135,11 +141,7 @@ class MCMCSampler(Sampler):
             mutation_kwargs=mutation_kwargs,
             particle_transform=self._particle_transform(),
             callbacks=callbacks,
-            checkpoint_writers=self._checkpoint_writers(
-                checkpoint_file_path,
-                checkpoint_every,
-                checkpoint_callback,
-            ),
+            checkpoint_writers=checkpoint_writers,
         )
         if resume_from is None:
             result = mcmc.run(

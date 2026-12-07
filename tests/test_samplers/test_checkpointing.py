@@ -9,6 +9,7 @@ from sequince.transforms import IdentityTransform
 
 from aspire.aspire import Aspire
 from aspire.samplers.base import load_checkpoint
+from aspire.samplers.mcmc import MiniPCN
 from aspire.samplers.smc import SMCSampler
 from aspire.samples import Samples
 from aspire.utils import recursively_save_to_h5_file
@@ -192,6 +193,60 @@ def test_aspire_pickle_checkpoint_resume(
     np.testing.assert_array_equal(samples.x, expected.x)
     assert samples.log_evidence == expected.log_evidence
     assert SMCCheckpoint.load_pickle(path).next_iteration > 1
+
+
+@pytest.mark.parametrize(
+    ("every", "expected_iterations"), [(2, [2, 3]), (5, [3])]
+)
+def test_smc_checkpoints_final_iteration(
+    sampler_kwargs: dict,
+    tmp_path: Path,
+    every: int,
+    expected_iterations: list[int],
+) -> None:
+    path = tmp_path / "final.h5"
+    checkpoints = []
+    sampler = SMCSampler(**sampler_kwargs)
+    sampler.sample(
+        12,
+        adaptive=False,
+        n_steps=3,
+        sampler_kwargs={"n_steps": 1},
+        rng=9,
+        checkpoint_every=every,
+        checkpoint_file_path=path,
+        checkpoint_callback=checkpoints.append,
+    )
+
+    assert [item.next_iteration for item in checkpoints] == expected_iterations
+    checkpoint = load_checkpoint(path)
+    assert checkpoint.next_iteration == 3
+    np.testing.assert_array_equal(
+        checkpoint.state.particles, sampler.result.final_state.particles
+    )
+
+
+def test_standalone_mcmc_checkpoints_final_block(
+    sampler_kwargs: dict, tmp_path: Path
+) -> None:
+    pytest.importorskip("minipcn")
+    path = tmp_path / "chain.pkl"
+    checkpoints = []
+    sampler = MiniPCN(**sampler_kwargs)
+    sampler.sample(
+        12,
+        n_steps=2,
+        rng=9,
+        checkpoint_every=5,
+        checkpoint_file_path=path,
+        checkpoint_callback=checkpoints.append,
+    )
+    assert [item.next_iteration for item in checkpoints] == [1]
+    checkpoint = load_checkpoint(path)
+    assert checkpoint.next_iteration == 1
+    np.testing.assert_array_equal(
+        checkpoint.state.particles, sampler.result.final_state.particles
+    )
 
 
 @pytest.mark.parametrize("backend", ["importance", "smc"])
