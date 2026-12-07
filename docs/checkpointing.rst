@@ -54,9 +54,11 @@ Resuming from a file
       with aspire.auto_checkpoint("run.h5", every=1):
           samples = aspire.sample_posterior(...)
 
-- ``resume_from_file`` loads config, flow, and the last checkpoint (if present), and
-  primes the instance to resume sampling; you can still override sampler kwargs when
-  calling ``sample_posterior``.
+- ``resume_from_file`` loads the configuration, fitted flow, and latest
+  checkpoint. It uses saved sampler options as defaults for
+  ``sample_posterior``. Options in ``resume_kwargs`` override saved settings,
+  and options passed directly to ``sample_posterior`` take precedence. Set
+  ``max_n_steps`` again to limit the number of iterations in the resumed run.
 
 Resuming with ``auto_checkpoint``
 ---------------------------------
@@ -138,4 +140,5 @@ Notes and tips
   persistence. The callback receives a committed
   :class:`sequince.checkpoint.SMCCheckpoint`, which can be serialized directly
   or inspected before being sent elsewhere.
-- When resuming, you must still specify the keyword arguments for :code:`sample_posterior`.
+- When resuming from a pickle file or passing a runtime checkpoint directly,
+  supply the sampler options to ``sample_posterior``.

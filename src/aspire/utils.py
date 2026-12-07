@@ -826,6 +826,8 @@ def encode_for_hdf5(value: Any) -> Any:
 
 def decode_from_hdf5(value: Any) -> Any:
     """Decode a value loaded from an HDF5 file, reversing encode_for_hdf5."""
+    if isinstance(value, np.generic):
+        value = value.item()
     if isinstance(value, bytes):  # HDF5 may store strings as bytes
         value = value.decode("utf-8")
     if isinstance(value, str):

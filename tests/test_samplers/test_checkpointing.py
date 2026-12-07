@@ -232,3 +232,45 @@ def test_callbacks_receive_float64_particles(backend: str) -> None:
     assert samples.x.dtype == torch.float64
     torch.testing.assert_close(samples.log_prior, log_prior(samples))
     torch.testing.assert_close(samples.log_likelihood, log_likelihood(samples))
+
+
+def test_hdf5_resume_restores_sampler_options(
+    sampler_kwargs: dict, tmp_path: Path
+) -> None:
+    pytest.importorskip("minipcn")
+    pytest.importorskip("zuko")
+    path = tmp_path / "run.h5"
+    target = {
+        "log_prior": sampler_kwargs["log_prior"],
+        "log_likelihood": sampler_kwargs["log_likelihood"],
+    }
+    aspire = Aspire(**target, dims=2)
+    training = Samples(np.random.default_rng(16).normal(size=(64, 2)))
+    options = {
+        "sampler": "smc",
+        "mutation": "minipcn",
+        "sampler_kwargs": {"n_steps": 2, "step_fn": "pcn"},
+        "target_efficiency": (0.5, 0.7),
+        "max_beta_step": 0.2,
+        "preconditioning": "none",
+    }
+    with aspire.auto_checkpoint(path):
+        aspire.fit(training, n_epochs=1)
+        partial = aspire.sample_posterior(16, max_n_steps=1, rng=3, **options)
+    assert partial.beta == pytest.approx(0.2)
+    expected = aspire.sample_posterior(16, rng=3, **options)
+
+    resumed = Aspire.resume_from_file(path, **target)
+    actual = resumed.sample_posterior()
+    assert actual.beta == 1.0
+    np.testing.assert_array_equal(actual.x, expected.x)
+    assert actual.log_evidence == expected.log_evidence
+
+    override_path = tmp_path / "override.h5"
+    with aspire.auto_checkpoint(override_path):
+        aspire.sample_posterior(16, max_n_steps=1, rng=3, **options)
+    resumed = Aspire.resume_from_file(
+        override_path, resume_kwargs={"max_n_steps": 2}, **target
+    )
+    actual = resumed.sample_posterior(max_n_steps=1)
+    assert actual.beta == pytest.approx(0.4)

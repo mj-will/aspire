@@ -426,14 +426,14 @@ class Aspire:
     def sample_posterior(
         self,
         n_samples: int | None = None,
-        sampler: str = "importance",
+        sampler: str | None = None,
         xp: Any = None,
         return_history: bool = False,
         preconditioning: str | None = None,
         preconditioning_kwargs: dict | None = None,
         checkpoint_path: str | None = None,
-        checkpoint_every: int = 1,
-        checkpoint_save_config: bool = True,
+        checkpoint_every: int | None = None,
+        checkpoint_save_config: bool | None = None,
         **kwargs,
     ) -> Samples:
         """Draw samples from the posterior distribution.
@@ -460,8 +460,9 @@ class Aspire:
         n_samples : int | None
             The number of sample to draw. If None, the behavior will depend on
             the sampler.
-        sampler: str
-            Sampling algorithm to use for drawing the posterior samples.
+        sampler: str or None
+            Sampling algorithm. None uses the saved sampler when resuming
+            or importance sampling for a new run.
         xp: Any
             Array API for the final samples.
         return_history : bool
@@ -479,10 +480,12 @@ class Aspire:
             in HDF5 files. If None, no checkpoint is saved unless
             within an :py:meth:`auto_checkpoint` context or a custom callback
             is provided.
-        checkpoint_every : int
+        checkpoint_every : int or None
             Frequency (in number of sampler iterations) to save the checkpoint.
-        checkpoint_save_config : bool
+            None uses the auto-checkpoint cadence or one.
+        checkpoint_save_config : bool or None
             Whether to save the Aspire configuration to the checkpoint.
+            None uses the auto-checkpoint setting or True.
         kwargs : dict
             Keyword arguments to pass to the sampler. These are passed
             automatically to the init method of the sampler or to the sample
@@ -493,22 +496,64 @@ class Aspire:
         samples : Samples
             Samples object contain samples and their corresponding weights.
         """
-        if (
-            sampler == "importance"
-            and hasattr(self, "_resume_sampler_type")
-            and self._resume_sampler_type
-        ):
-            sampler = self._resume_sampler_type
-
         if "resume_from" not in kwargs and hasattr(
             self, "_resume_from_default"
         ):
-            kwargs["resume_from"] = self._resume_from_default
-            if hasattr(self, "_resume_overrides"):
-                kwargs.update(self._resume_overrides)
-            if hasattr(self, "_resume_n_samples") and n_samples is None:
-                n_samples = self._resume_n_samples
+            config = self._resume_sampler_config
+            saved_options = dict(
+                (config.get("sample_calls") or {}).get("kwargs") or {}
+            )
+            # The runtime restores the RNG. Output paths and iteration
+            # limits belong to the invocation that created the checkpoint.
+            for key in (
+                "rng",
+                "checkpoint_file_path",
+                "checkpoint_every",
+                "max_n_steps",
+            ):
+                saved_options.pop(key, None)
+            efficiency = saved_options.get("target_efficiency")
+            if getattr(efficiency, "ndim", None) == 1:
+                saved_options["target_efficiency"] = tuple(efficiency)
 
+            overrides = dict(self._resume_overrides)
+            resume_sampler = overrides.pop(
+                "sampler", self._resume_sampler_type
+            )
+            resume_count = overrides.pop("n_samples", self._resume_n_samples)
+            resume_preconditioning = overrides.pop(
+                "preconditioning", config.get("preconditioning")
+            )
+            resume_preconditioning_kwargs = overrides.pop(
+                "preconditioning_kwargs", config.get("preconditioning_kwargs")
+            )
+            resume_path = overrides.pop("checkpoint_path", None)
+            resume_every = overrides.pop("checkpoint_every", None)
+            resume_save_config = overrides.pop("checkpoint_save_config", None)
+            sampler = resume_sampler if sampler is None else sampler
+            n_samples = resume_count if n_samples is None else n_samples
+            if preconditioning is None:
+                preconditioning = resume_preconditioning
+            if preconditioning_kwargs is None:
+                preconditioning_kwargs = resume_preconditioning_kwargs
+            if checkpoint_path is None:
+                checkpoint_path = resume_path
+            if checkpoint_every is None:
+                checkpoint_every = resume_every
+            if checkpoint_save_config is None:
+                checkpoint_save_config = resume_save_config
+            kwargs = {
+                **saved_options,
+                **(config.get("sampler_init_kwargs") or {}),
+                "resume_from": self._resume_from_default,
+                **overrides,
+                **kwargs,
+            }
+
+        if sampler is None:
+            sampler = (
+                getattr(self, "_resume_sampler_type", None) or "importance"
+            )
         SamplerClass = self.get_sampler_class(sampler)
         # Determine sampler initialization parameters
         # and remove them from kwargs
@@ -535,8 +580,14 @@ class Aspire:
         defaults = getattr(self, "_checkpoint_defaults", None)
         if checkpoint_path is None and defaults:
             checkpoint_path = defaults["path"]
-            checkpoint_every = defaults["every"]
-            checkpoint_save_config = defaults["save_config"]
+            if checkpoint_every is None:
+                checkpoint_every = defaults["every"]
+            if checkpoint_save_config is None:
+                checkpoint_save_config = defaults["save_config"]
+        if checkpoint_every is None:
+            checkpoint_every = 1
+        if checkpoint_save_config is None:
+            checkpoint_save_config = True
         saved_flow = defaults.get("saved_flow", False) if defaults else False
         saved_config = (
             defaults.get("saved_config", False) if defaults else False
@@ -549,9 +600,11 @@ class Aspire:
         if checkpoint_path is not None:
             # Check if sampler supports checkpointing
             signatured_sample = signature(self._sampler.sample)
-            if not {"checkpoint_file_path", "checkpoint_every"}.issubset(
-                signatured_sample.parameters
-            ):
+            supports_checkpoint = {
+                "checkpoint_file_path",
+                "checkpoint_every",
+            }.issubset(signatured_sample.parameters)
+            if not supports_checkpoint:
                 logger.warning(
                     f"Sampler {sampler} does not support checkpointing. Checkpoint will not be saved."
                 )
@@ -590,14 +643,16 @@ class Aspire:
                         h5_file,
                         include_sampler_config=False,
                     )
+                    if defaults is not None:
+                        defaults["saved_config"] = True
+                if checkpoint_save_config and (
+                    supports_checkpoint or "sampler_config" not in h5_file
+                ):
                     if "sampler_config" in h5_file:
                         del h5_file["sampler_config"]
                     self.save_sampler_config(
-                        h5_file,
-                        include_sample_calls="last",
+                        h5_file, include_sample_calls="last"
                     )
-                    if defaults is not None:
-                        defaults["saved_config"] = True
                 if (
                     self.flow is not None
                     and not saved_flow
@@ -903,6 +958,14 @@ class Aspire:
         config = self.sampler.config_dict(**kwargs) if self.sampler else {}
         if hasattr(self, "_last_sampler_type"):
             config["sampler_type"] = self._last_sampler_type
+        call = getattr(self, "_last_sample_posterior_kwargs", {})
+        for key in (
+            "preconditioning",
+            "preconditioning_kwargs",
+            "sampler_init_kwargs",
+        ):
+            if key in call:
+                config[key] = call[key]
         recursively_save_to_h5_file(
             h5_file,
             path,
