@@ -53,8 +53,9 @@ and release versions follow [PEP 440](https://peps.python.org/pep-0440/).
   of silently omitting periodic wrapping in the Sequince transform helper.
 - Preserve particle precision in likelihood and prior callbacks so evaluations
   used for sampling and evidence correspond to the stored particles.
-- Restore saved sampler and mutation options when resuming from HDF5.
-- Write runtime checkpoints after the final iteration.
+- Restore saved sampler and mutation options when resuming from HDF5, write
+  runtime checkpoints after the final iteration, and leave pickle paths to the
+  sampler when fitting.
 
 ## [0.1.0] - 2026-08-03
 

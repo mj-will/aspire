@@ -231,7 +231,8 @@ class Aspire:
         samples : Samples
             The samples to fit the flow to.
         checkpoint_path : str | None
-            Path to save the checkpoint. If None, no checkpoint is saved.
+            HDF5 path to save the fitted flow and configuration. Pickle
+            paths are reserved for sampler runtime state.
         checkpoint_save_config : bool
             Whether to save the Aspire configuration to the checkpoint.
         overwrite : bool
@@ -271,7 +272,9 @@ class Aspire:
         saved_config = (
             defaults.get("saved_config", False) if defaults else False
         )
-        if checkpoint_path is not None:
+        if checkpoint_path is not None and Path(
+            checkpoint_path
+        ).suffix.lower() not in (".pkl", ".pickle"):
             with AspireFile(checkpoint_path, "a") as h5_file:
                 if checkpoint_save_config and not saved_config:
                     if "aspire_config" in h5_file:

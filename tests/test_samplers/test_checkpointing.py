@@ -289,6 +289,37 @@ def test_callbacks_receive_float64_particles(backend: str) -> None:
     torch.testing.assert_close(samples.log_likelihood, log_likelihood(samples))
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_fit_leaves_pickle_checkpoint_to_sampler(
+    sampler_kwargs: dict, tmp_path: Path, existing: bool
+) -> None:
+    pytest.importorskip("zuko")
+    path = tmp_path / "run.PKL"
+    aspire = Aspire(
+        log_prior=sampler_kwargs["log_prior"],
+        log_likelihood=sampler_kwargs["log_likelihood"],
+        dims=2,
+    )
+    options = dict(
+        sampler="smc", adaptive=False, n_steps=2, sampler_kwargs={"n_steps": 1}
+    )
+    training = Samples(np.random.default_rng(16).normal(size=(64, 2)))
+    if existing:
+        aspire.fit(training, n_epochs=1)
+        aspire.sample_posterior(16, checkpoint_path=path, rng=3, **options)
+        before_fit = path.read_bytes()
+
+    with aspire.auto_checkpoint(path):
+        aspire.fit(training, n_epochs=1)
+        if existing:
+            assert path.read_bytes() == before_fit
+        else:
+            assert not path.exists()
+        aspire.sample_posterior(16, rng=3, **options)
+
+    assert SMCCheckpoint.load_pickle(path).next_iteration == 2
+
+
 def test_hdf5_resume_restores_sampler_options(
     sampler_kwargs: dict, tmp_path: Path
 ) -> None:
