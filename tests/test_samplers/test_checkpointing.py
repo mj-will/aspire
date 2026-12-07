@@ -10,6 +10,7 @@ from sequince.transforms import IdentityTransform
 from aspire.aspire import Aspire
 from aspire.samplers.base import load_checkpoint
 from aspire.samplers.smc import SMCSampler
+from aspire.samples import Samples
 from aspire.utils import recursively_save_to_h5_file
 
 
@@ -191,3 +192,43 @@ def test_aspire_pickle_checkpoint_resume(
     np.testing.assert_array_equal(samples.x, expected.x)
     assert samples.log_evidence == expected.log_evidence
     assert SMCCheckpoint.load_pickle(path).next_iteration > 1
+
+
+@pytest.mark.parametrize("backend", ["importance", "smc"])
+def test_callbacks_receive_float64_particles(backend: str) -> None:
+    torch = pytest.importorskip("torch")
+    torch_xp = pytest.importorskip("array_api_compat.torch")
+    pytest.importorskip("zuko")
+    callback_dtypes = {"prior": set(), "likelihood": set()}
+
+    def log_prior(samples: Samples) -> torch.Tensor:
+        callback_dtypes["prior"].add(samples.x.dtype)
+        return -0.5 * samples.x.square().sum(dim=-1)
+
+    def log_likelihood(samples: Samples) -> torch.Tensor:
+        callback_dtypes["likelihood"].add(samples.x.dtype)
+        return -0.5 * (samples.x - 0.1).square().sum(dim=-1)
+
+    aspire = Aspire(
+        log_prior=log_prior,
+        log_likelihood=log_likelihood,
+        dims=2,
+        dtype="float64",
+        xp=torch_xp,
+    )
+    rng = np.random.default_rng(16)
+    aspire.fit(Samples(rng.normal(size=(64, 2))), n_epochs=1)
+    options = (
+        {"adaptive": False, "n_steps": 2, "sampler_kwargs": {"n_steps": 1}}
+        if backend == "smc"
+        else {}
+    )
+    samples = aspire.sample_posterior(16, sampler=backend, rng=3, **options)
+
+    assert callback_dtypes == {
+        "prior": {torch.float64},
+        "likelihood": {torch.float64},
+    }
+    assert samples.x.dtype == torch.float64
+    torch.testing.assert_close(samples.log_prior, log_prior(samples))
+    torch.testing.assert_close(samples.log_likelihood, log_likelihood(samples))

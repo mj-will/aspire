@@ -396,6 +396,7 @@ class Sampler:
             particles,
             parameters=self.parameters,
             xp=array_namespace(particles),
+            dtype=particles.dtype,
         )
 
     def _log_prior_array(self, particles: Array) -> Array:

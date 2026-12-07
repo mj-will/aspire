@@ -51,6 +51,8 @@ and release versions follow [PEP 440](https://peps.python.org/pep-0440/).
 
 - Reject periodic parameter configurations without finite prior bounds instead
   of silently omitting periodic wrapping in the Sequince transform helper.
+- Preserve particle precision in likelihood and prior callbacks so evaluations
+  used for sampling and evidence correspond to the stored particles.
 
 ## [0.1.0] - 2026-08-03
 
