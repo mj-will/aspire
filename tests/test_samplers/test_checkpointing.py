@@ -9,6 +9,7 @@ from sequince.transforms import IdentityTransform
 
 from aspire.aspire import Aspire
 from aspire.samplers.base import load_checkpoint
+from aspire.samplers.importance import ImportanceSampler
 from aspire.samplers.mcmc import MiniPCN
 from aspire.samplers.smc import SMCSampler
 from aspire.samples import Samples
@@ -360,3 +361,27 @@ def test_hdf5_resume_restores_sampler_options(
     )
     actual = resumed.sample_posterior(max_n_steps=1)
     assert actual.beta == pytest.approx(0.4)
+
+
+def test_prior_flow_assignment_replaces_active_proposal(
+    sampler_kwargs: dict,
+) -> None:
+    class ShiftedFlow(type(sampler_kwargs["proposal"])):
+        def sample_and_log_prob(self, n_samples, context=None, *, rng=None):
+            particles, _ = super().sample_and_log_prob(
+                n_samples, context, rng=rng
+            )
+            particles += 4.0
+            return particles, self.log_prob(particles)
+
+        def log_prob(self, particles, context=None):
+            return super().log_prob(particles - 4.0, context)
+
+    sampler = ImportanceSampler(**sampler_kwargs)
+    proposal = ShiftedFlow()
+    with pytest.warns(DeprecationWarning, match="prior_flow is deprecated"):
+        sampler.prior_flow = proposal
+    samples = sampler.sample(16, rng=7)
+    assert sampler.proposal is proposal
+    assert samples.x.mean() > 3.0
+    np.testing.assert_array_equal(samples.log_q, proposal.log_prob(samples.x))

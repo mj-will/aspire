@@ -251,14 +251,10 @@ class Sampler:
             raise TypeError(
                 "log_likelihood, log_prior, dims and xp are required."
             )
+        self.dims = dims
         self.proposal = proposal
-        self._validated_proposal = _ValidatedFlowProposal(
-            proposal.flow if isinstance(proposal, FlowProposal) else proposal,
-            dims,
-        )
         self._log_likelihood = log_likelihood
         self._log_prior = log_prior
-        self.dims = dims
         self.xp = xp
         self.backend_str = determine_backend_name(xp=self.xp)
         self.dtype = dtype
@@ -270,6 +266,19 @@ class Sampler:
             if preconditioning_transform is None
             else preconditioning_transform
         )
+
+    @property
+    def proposal(self) -> NormalizingFlow | LegacyFlow | FlowProposal:
+        """The supplied proposal used to build the validated adapter."""
+        return self._proposal_input
+
+    @proposal.setter
+    def proposal(
+        self, value: NormalizingFlow | LegacyFlow | FlowProposal
+    ) -> None:
+        flow = value.flow if isinstance(value, FlowProposal) else value
+        self._validated_proposal = _ValidatedFlowProposal(flow, self.dims)
+        self._proposal_input = value
 
     @property
     def prior_flow(self) -> NormalizingFlow | LegacyFlow | FlowProposal:

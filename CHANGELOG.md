@@ -57,6 +57,7 @@ and release versions follow [PEP 440](https://peps.python.org/pep-0440/).
 - Restore saved sampler and mutation options when resuming from HDF5, write
   runtime checkpoints after the final iteration, and leave pickle paths to the
   sampler when fitting.
+- Update the active proposal when assigning the deprecated `prior_flow` alias.
 
 ## [0.1.0] - 2026-08-03
 
