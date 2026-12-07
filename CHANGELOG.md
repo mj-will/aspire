@@ -7,15 +7,57 @@ and release versions follow [PEP 440](https://peps.python.org/pep-0440/).
 
 ## [Unreleased]
 
+### Added
+
+- Provide `aspire.compat.LegacyFlowAdapter` for externally supplied old-style
+  flows, including training histories and save/load persistence.
+- Add `from_state` sample constructors for cached Sequince particle-state
+  conversion, including beta and evidence for `SMCSamples`.
+
 ### Changed
 
+- Route `smc` to the base SMC sampler with differential-evolution mutation
+  by default, configurable through `mutation`. Use `minipcn_smc` to retain
+  MiniPCN mutation.
+- Delegate SMC and MCMC execution to Sequince and flow implementations to
+  Sequince Density. Sampling trajectories and RNG behavior differ from previous
+  Aspire releases.
 - Require Sequince 0.1.0 or later and keep MiniPCN optional through
   `aspire-inference[minipcn]`.
+- Rename the sampler constructor argument and stored input from `prior_flow`
+  to `proposal`, preparing the interface for proposal families beyond flows.
+- Use native Sequince runtime checkpoints, supporting HDF5 and pickle files
+  for saving and resuming SMC/MCMC runs.
+- Treat periodic parameters as ordinary coordinates in flow preconditioning,
+  using the same bounded and affine transforms as other parameters.
+- Return an equally weighted terminal SMC population directly when its size
+  matches the requested count. Resampling for a different count uses additional
+  mutation only when increasing the count.
+
+### Removed
+
+- Remove the legacy flow/transform modules and sampler extension helpers.
+  Custom plugins must adopt Sequince's protocols or wrap existing flow
+  instances with `LegacyFlowAdapter`.
+- Stop accepting pre-migration sampler checkpoints and saved-flow groups. Refit
+  proposals and start new checkpoint files when migrating.
+
+### Deprecated
+
+- Retain `prior_flow` as a deprecated sampler constructor keyword and attribute.
+- Accept the legacy `beta_tolerance` SMC argument with a `DeprecationWarning`.
+  It has no effect with the Sequince backend.
 
 ### Fixed
 
 - Reject periodic parameter configurations without finite prior bounds instead
   of silently omitting periodic wrapping in the Sequince transform helper.
+- Preserve particle precision in likelihood and prior callbacks so evaluations
+  used for sampling and evidence correspond to the stored particles.
+- Restore saved sampler and mutation options when resuming from HDF5, write
+  runtime checkpoints after the final iteration, and leave pickle paths to the
+  sampler when fitting.
+- Update the active proposal when assigning the deprecated `prior_flow` alias.
 
 ## [0.1.0] - 2026-08-03
 

@@ -1,4 +1,5 @@
 import copy
+import importlib
 import logging
 import multiprocessing as mp
 import pickle
@@ -9,22 +10,29 @@ from pathlib import Path
 from typing import Any, Callable
 
 import h5py
-
-from .flows import get_flow_wrapper
-from .flows.base import Flow
-from .history import FlowHistory, History
-from .samplers.base import Sampler
-from .samples import Samples
-from .transforms import (
-    CompositeTransform,
-    FlowPreconditioningTransform,
+from array_api_compat import array_namespace
+from sequince.checkpoint import SMCCheckpoint
+from sequince.flows import (
+    NormalizingFlow,
+    flow_state_dict,
+    load_flow_state_dict,
+)
+from sequince.transforms import (
     FlowTransform,
 )
+
+from .compat import LegacyFlow, _adapt_flow
+from .history import FlowHistory, History
+from .samplers.base import Sampler, load_checkpoint
+from .samples import Samples
 from .utils import (
     AspireFile,
+    build_particle_transform,
     function_id,
+    get_flow_class,
     load_from_h5_file,
     recursively_save_to_h5_file,
+    resolve_dtype,
     resolve_xp,
 )
 
@@ -61,7 +69,7 @@ class Aspire:
     xp : Callable | None
         The array backend to use. If None, the default backend will be
         used.
-    flow : Flow | None
+    flow : NormalizingFlow | LegacyFlow | None
         The flow object, if it already exists.
         If None, a new flow will be created.
     flow_backend : str
@@ -89,7 +97,7 @@ class Aspire:
         bounded_transform: str = "logit",
         device: str | None = None,
         xp: Callable | None = None,
-        flow: Flow | None = None,
+        flow: NormalizingFlow | LegacyFlow | None = None,
         flow_backend: str = "zuko",
         flow_matching: bool = False,
         eps: float = 1e-6,
@@ -113,7 +121,7 @@ class Aspire:
         self.xp = xp
         self.dtype = dtype
 
-        self._flow = flow
+        self._flow = _adapt_flow(flow) if flow is not None else None
         self._sampler = None
 
     @property
@@ -122,9 +130,9 @@ class Aspire:
         return self._flow
 
     @flow.setter
-    def flow(self, flow: Flow):
+    def flow(self, flow: NormalizingFlow | LegacyFlow):
         """Set the normalizing flow object."""
-        self._flow = flow
+        self._flow = _adapt_flow(flow)
 
     @property
     def sampler(self) -> Sampler | None:
@@ -175,19 +183,18 @@ class Aspire:
         return samples
 
     def init_flow(self):
-        FlowClass, xp = get_flow_wrapper(
+        FlowClass = get_flow_class(
             backend=self.flow_backend, flow_matching=self.flow_matching
         )
+        xp = FlowClass.xp
 
-        data_transform = FlowTransform(
+        particle_transform = build_particle_transform(
             parameters=self.parameters,
             prior_bounds=self.prior_bounds,
+            periodic_parameters=None,
             bounded_to_unbounded=self.bounded_to_unbounded,
             bounded_transform=self.bounded_transform,
-            device=self.device,
-            xp=xp,
             eps=self.eps,
-            dtype=self.dtype,
         )
 
         # Check if FlowClass takes `parameters` as an argument
@@ -199,9 +206,13 @@ class Aspire:
 
         self._flow = FlowClass(
             dims=self.dims,
-            device=self.device,
-            data_transform=data_transform,
-            dtype=self.dtype,
+            device=self.device or "cpu",
+            particle_transform=particle_transform,
+            dtype=(
+                resolve_dtype(self.dtype, xp)
+                if self.dtype is not None
+                else None
+            ),
             **self.flow_kwargs,
         )
 
@@ -220,7 +231,8 @@ class Aspire:
         samples : Samples
             The samples to fit the flow to.
         checkpoint_path : str | None
-            Path to save the checkpoint. If None, no checkpoint is saved.
+            HDF5 path to save the fitted flow and configuration. Pickle
+            paths are reserved for sampler runtime state.
         checkpoint_save_config : bool
             Whether to save the Aspire configuration to the checkpoint.
         overwrite : bool
@@ -244,7 +256,15 @@ class Aspire:
 
         self.training_samples = samples
         logger.info(f"Training with {len(samples.x)} samples")
-        history = self.flow.fit(samples.x, **kwargs)
+        fit_result = self.flow.fit(samples.x, **kwargs)
+        if isinstance(fit_result, FlowHistory):
+            history = fit_result
+        else:
+            fit_history = getattr(self.flow, "fit_history", {})
+            history = FlowHistory(
+                training_loss=list(fit_history.get("training_loss", [])),
+                validation_loss=list(fit_history.get("validation_loss", [])),
+            )
         defaults = getattr(self, "_checkpoint_defaults", None)
         if checkpoint_path is None and defaults:
             checkpoint_path = defaults["path"]
@@ -252,7 +272,9 @@ class Aspire:
         saved_config = (
             defaults.get("saved_config", False) if defaults else False
         )
-        if checkpoint_path is not None:
+        if checkpoint_path is not None and Path(
+            checkpoint_path
+        ).suffix.lower() not in (".pkl", ".pickle"):
             with AspireFile(checkpoint_path, "a") as h5_file:
                 if checkpoint_save_config and not saved_config:
                     if "aspire_config" in h5_file:
@@ -282,13 +304,15 @@ class Aspire:
         elif sampler_type == "emcee":
             from .samplers.mcmc import Emcee as SamplerClass
         elif sampler_type == "emcee_smc":
-            from .samplers.smc.emcee import EmceeSMC as SamplerClass
+            from .samplers.smc import EmceeSMC as SamplerClass
+        elif sampler_type == "blackjax_smc":
+            from .samplers.smc import BlackJAXSMC as SamplerClass
         elif sampler_type == "minipcn":
             from .samplers.mcmc import MiniPCN as SamplerClass
-        elif sampler_type in ["smc", "minipcn_smc"]:
-            from .samplers.smc.minipcn import MiniPCNSMC as SamplerClass
-        elif sampler_type == "blackjax_smc":
-            from .samplers.smc.blackjax import BlackJAXSMC as SamplerClass
+        elif sampler_type == "smc":
+            from .samplers.smc import SMCSampler as SamplerClass
+        elif sampler_type == "minipcn_smc":
+            from .samplers.smc import MiniPCNSMC as SamplerClass
         else:
             from importlib.metadata import entry_points
 
@@ -335,34 +359,56 @@ class Aspire:
         if preconditioning is None or preconditioning == "none":
             transform = None
         elif preconditioning in ["standard", "default"]:
-            preconditioning_kwargs = preconditioning_kwargs or {}
+            preconditioning_kwargs = dict(preconditioning_kwargs or {})
             preconditioning_kwargs.setdefault("affine_transform", False)
             preconditioning_kwargs.setdefault("bounded_to_unbounded", False)
             preconditioning_kwargs.setdefault("bounded_transform", "logit")
-            transform = CompositeTransform(
+            transform = build_particle_transform(
                 parameters=self.parameters,
                 prior_bounds=self.prior_bounds,
                 periodic_parameters=self.periodic_parameters,
-                xp=self.xp,
-                device=self.device,
-                dtype=self.dtype,
+                eps=self.eps,
                 **preconditioning_kwargs,
             )
         elif preconditioning == "flow":
-            preconditioning_kwargs = preconditioning_kwargs or {}
+            preconditioning_kwargs = dict(preconditioning_kwargs or {})
+            fit_kwargs = preconditioning_kwargs.pop("fit_kwargs", None)
+            flow_kwargs = dict(
+                preconditioning_kwargs.pop("flow_kwargs", self.flow_kwargs)
+            )
             preconditioning_kwargs.setdefault("affine_transform", False)
-            transform = FlowPreconditioningTransform(
+            preconditioning_kwargs.setdefault(
+                "bounded_to_unbounded", self.bounded_to_unbounded
+            )
+            preconditioning_kwargs.setdefault(
+                "bounded_transform", self.bounded_transform
+            )
+            particle_transform = build_particle_transform(
                 parameters=self.parameters,
-                flow_backend=self.flow_backend,
-                flow_kwargs=self.flow_kwargs,
-                flow_matching=self.flow_matching,
-                periodic_parameters=self.periodic_parameters,
-                bounded_to_unbounded=self.bounded_to_unbounded,
+                periodic_parameters=None,
                 prior_bounds=self.prior_bounds,
-                xp=self.xp,
-                dtype=self.dtype,
-                device=self.device,
+                eps=self.eps,
                 **preconditioning_kwargs,
+            )
+            FlowClass = get_flow_class(
+                backend=self.flow_backend,
+                flow_matching=self.flow_matching,
+            )
+            flow_xp = FlowClass.xp
+            transform_flow = FlowClass(
+                dims=self.dims,
+                device=self.device or "cpu",
+                particle_transform=particle_transform,
+                dtype=(
+                    resolve_dtype(self.dtype, flow_xp)
+                    if self.dtype is not None
+                    else None
+                ),
+                **flow_kwargs,
+            )
+            transform = FlowTransform(
+                transform_flow,
+                fit_kwargs=fit_kwargs,
             )
         else:
             raise ValueError(f"Unknown preconditioning: {preconditioning}")
@@ -371,7 +417,7 @@ class Aspire:
             log_likelihood=self.log_likelihood,
             log_prior=self.log_prior,
             dims=self.dims,
-            prior_flow=self.flow,
+            proposal=self.flow,
             xp=self.xp,
             dtype=self.dtype,
             preconditioning_transform=transform,
@@ -383,21 +429,21 @@ class Aspire:
     def sample_posterior(
         self,
         n_samples: int | None = None,
-        sampler: str = "importance",
+        sampler: str | None = None,
         xp: Any = None,
         return_history: bool = False,
         preconditioning: str | None = None,
         preconditioning_kwargs: dict | None = None,
         checkpoint_path: str | None = None,
-        checkpoint_every: int = 1,
-        checkpoint_save_config: bool = True,
+        checkpoint_every: int | None = None,
+        checkpoint_save_config: bool | None = None,
         **kwargs,
     ) -> Samples:
         """Draw samples from the posterior distribution.
 
-        If using a sampler that calls an external sampler, e.g.
-        :code:`minipcn` then keyword arguments for this sampler should be
-        specified in :code:`sampler_kwargs`. For example:
+        For SMC, mutation options belong in :code:`sampler_kwargs`.
+        For standalone MCMC, pass chain and mutation options directly.
+        For example:
 
         .. code-block:: python
 
@@ -417,8 +463,9 @@ class Aspire:
         n_samples : int | None
             The number of sample to draw. If None, the behavior will depend on
             the sampler.
-        sampler: str
-            Sampling algorithm to use for drawing the posterior samples.
+        sampler: str or None
+            Sampling algorithm. None uses the saved sampler when resuming
+            or importance sampling for a new run.
         xp: Any
             Array API for the final samples.
         return_history : bool
@@ -431,13 +478,17 @@ class Aspire:
         preconditioning_kwargs: dict
             Keyword arguments to pass to the preconditioning transform.
         checkpoint_path : str | None
-            Path to save the checkpoint. If None, no checkpoint is saved unless
+            HDF5 (.h5/.hdf5) or pickle (.pkl/.pickle) checkpoint path. Pickle
+            files contain sampler state only; config and flow are saved only
+            in HDF5 files. If None, no checkpoint is saved unless
             within an :py:meth:`auto_checkpoint` context or a custom callback
             is provided.
-        checkpoint_every : int
+        checkpoint_every : int or None
             Frequency (in number of sampler iterations) to save the checkpoint.
-        checkpoint_save_config : bool
+            None uses the auto-checkpoint cadence or one.
+        checkpoint_save_config : bool or None
             Whether to save the Aspire configuration to the checkpoint.
+            None uses the auto-checkpoint setting or True.
         kwargs : dict
             Keyword arguments to pass to the sampler. These are passed
             automatically to the init method of the sampler or to the sample
@@ -448,22 +499,64 @@ class Aspire:
         samples : Samples
             Samples object contain samples and their corresponding weights.
         """
-        if (
-            sampler == "importance"
-            and hasattr(self, "_resume_sampler_type")
-            and self._resume_sampler_type
-        ):
-            sampler = self._resume_sampler_type
-
         if "resume_from" not in kwargs and hasattr(
             self, "_resume_from_default"
         ):
-            kwargs["resume_from"] = self._resume_from_default
-            if hasattr(self, "_resume_overrides"):
-                kwargs.update(self._resume_overrides)
-            if hasattr(self, "_resume_n_samples") and n_samples == 1000:
-                n_samples = self._resume_n_samples
+            config = self._resume_sampler_config
+            saved_options = dict(
+                (config.get("sample_calls") or {}).get("kwargs") or {}
+            )
+            # The runtime restores the RNG. Output paths and iteration
+            # limits belong to the invocation that created the checkpoint.
+            for key in (
+                "rng",
+                "checkpoint_file_path",
+                "checkpoint_every",
+                "max_n_steps",
+            ):
+                saved_options.pop(key, None)
+            efficiency = saved_options.get("target_efficiency")
+            if getattr(efficiency, "ndim", None) == 1:
+                saved_options["target_efficiency"] = tuple(efficiency)
 
+            overrides = dict(self._resume_overrides)
+            resume_sampler = overrides.pop(
+                "sampler", self._resume_sampler_type
+            )
+            resume_count = overrides.pop("n_samples", self._resume_n_samples)
+            resume_preconditioning = overrides.pop(
+                "preconditioning", config.get("preconditioning")
+            )
+            resume_preconditioning_kwargs = overrides.pop(
+                "preconditioning_kwargs", config.get("preconditioning_kwargs")
+            )
+            resume_path = overrides.pop("checkpoint_path", None)
+            resume_every = overrides.pop("checkpoint_every", None)
+            resume_save_config = overrides.pop("checkpoint_save_config", None)
+            sampler = resume_sampler if sampler is None else sampler
+            n_samples = resume_count if n_samples is None else n_samples
+            if preconditioning is None:
+                preconditioning = resume_preconditioning
+            if preconditioning_kwargs is None:
+                preconditioning_kwargs = resume_preconditioning_kwargs
+            if checkpoint_path is None:
+                checkpoint_path = resume_path
+            if checkpoint_every is None:
+                checkpoint_every = resume_every
+            if checkpoint_save_config is None:
+                checkpoint_save_config = resume_save_config
+            kwargs = {
+                **saved_options,
+                **(config.get("sampler_init_kwargs") or {}),
+                "resume_from": self._resume_from_default,
+                **overrides,
+                **kwargs,
+            }
+
+        if sampler is None:
+            sampler = (
+                getattr(self, "_resume_sampler_type", None) or "importance"
+            )
         SamplerClass = self.get_sampler_class(sampler)
         # Determine sampler initialization parameters
         # and remove them from kwargs
@@ -490,34 +583,48 @@ class Aspire:
         defaults = getattr(self, "_checkpoint_defaults", None)
         if checkpoint_path is None and defaults:
             checkpoint_path = defaults["path"]
-            checkpoint_every = defaults["every"]
-            checkpoint_save_config = defaults["save_config"]
+            if checkpoint_every is None:
+                checkpoint_every = defaults["every"]
+            if checkpoint_save_config is None:
+                checkpoint_save_config = defaults["save_config"]
+        if checkpoint_every is None:
+            checkpoint_every = 1
+        if checkpoint_save_config is None:
+            checkpoint_save_config = True
         saved_flow = defaults.get("saved_flow", False) if defaults else False
         saved_config = (
             defaults.get("saved_config", False) if defaults else False
         )
+        if kwargs.get("checkpoint_callback") is not None:
+            kwargs.setdefault("checkpoint_every", checkpoint_every)
+        pickle_checkpoint = checkpoint_path is not None and Path(
+            checkpoint_path
+        ).suffix.lower() in (".pkl", ".pickle")
         if checkpoint_path is not None:
             # Check if sampler supports checkpointing
             signatured_sample = signature(self._sampler.sample)
-            if not {"checkpoint_file_path", "checkpoint_every"}.issubset(
-                signatured_sample.parameters
-            ):
+            supports_checkpoint = {
+                "checkpoint_file_path",
+                "checkpoint_every",
+            }.issubset(signatured_sample.parameters)
+            if not supports_checkpoint:
                 logger.warning(
                     f"Sampler {sampler} does not support checkpointing. Checkpoint will not be saved."
                 )
             else:
                 kwargs.setdefault("checkpoint_file_path", checkpoint_path)
                 kwargs.setdefault("checkpoint_every", checkpoint_every)
-            with AspireFile(checkpoint_path, "a") as h5_file:
-                if (
-                    self.flow is not None
-                    and not saved_flow
-                    and "flow" not in h5_file
-                ):
-                    self.save_flow(h5_file)
-                    saved_flow = True
-                    if defaults is not None:
-                        defaults["saved_flow"] = True
+            if not pickle_checkpoint:
+                with AspireFile(checkpoint_path, "a") as h5_file:
+                    if (
+                        self.flow is not None
+                        and not saved_flow
+                        and "flow" not in h5_file
+                    ):
+                        self.save_flow(h5_file)
+                        saved_flow = True
+                        if defaults is not None:
+                            defaults["saved_flow"] = True
 
         samples = self._sampler.sample(n_samples, **kwargs)
         self._last_sample_posterior_kwargs = {
@@ -530,7 +637,7 @@ class Aspire:
             "sampler_init_kwargs": sampler_kwargs,
             "sample_kwargs": copy.deepcopy(kwargs),
         }
-        if checkpoint_path is not None:
+        if checkpoint_path is not None and not pickle_checkpoint:
             with AspireFile(checkpoint_path, "a") as h5_file:
                 if checkpoint_save_config and not saved_config:
                     if "aspire_config" in h5_file:
@@ -539,14 +646,16 @@ class Aspire:
                         h5_file,
                         include_sampler_config=False,
                     )
+                    if defaults is not None:
+                        defaults["saved_config"] = True
+                if checkpoint_save_config and (
+                    supports_checkpoint or "sampler_config" not in h5_file
+                ):
                     if "sampler_config" in h5_file:
                         del h5_file["sampler_config"]
                     self.save_sampler_config(
-                        h5_file,
-                        include_sample_calls="last",
+                        h5_file, include_sample_calls="last"
                     )
-                    if defaults is not None:
-                        defaults["saved_config"] = True
                 if (
                     self.flow is not None
                     and not saved_flow
@@ -610,7 +719,7 @@ class Aspire:
         """
         (
             aspire,
-            checkpoint_bytes,
+            checkpoint,
             checkpoint_state,
             sampler_config,
             saved_sampler_type,
@@ -626,7 +735,7 @@ class Aspire:
         )
 
         aspire._set_resume_defaults(
-            checkpoint_bytes=checkpoint_bytes,
+            checkpoint=checkpoint,
             checkpoint_state=checkpoint_state,
             sampler_config=sampler_config,
             saved_sampler_type=saved_sampler_type,
@@ -654,22 +763,25 @@ class Aspire:
         resume: bool = False,
     ):
         """
-        Context manager to auto-save checkpoints, config, and flow to a file.
+        Context manager to auto-save sampler checkpoints to a file.
 
         Within the context, sample_posterior will default to writing checkpoints
-        to the given path with the specified frequency, and will append config/flow
-        after sampling.
+        to the given path with the specified frequency. HDF5 files also store
+        Aspire configuration and the fitted flow; pickle files store only
+        native Sequince sampler state.
 
         Parameters
         ----------
         path : str
-            Path to save the checkpoint file.
+            HDF5 (.h5/.hdf5) or pickle (.pkl/.pickle) checkpoint path.
+            Pickle files store sampler state only; the existing Aspire
+            configuration and fitted flow are used when resuming.
         every : int
             Frequency (in number of sampler iterations) to save the checkpoint.
         save_config : bool
-            Whether to save the Aspire configuration to the checkpoint file.
+            Whether to save the Aspire configuration in an HDF5 checkpoint.
         save_flow : bool
-            Whether to save the flow to the checkpoint file.
+            Whether to save the flow in an HDF5 checkpoint.
         resume : bool
             Whether to attempt to resume from an existing checkpoint at the path.
         """
@@ -699,7 +811,7 @@ class Aspire:
         if resume and path.is_file():
             logger.info(f"Resuming from checkpoint file at {path}")
             (
-                checkpoint_bytes,
+                checkpoint,
                 checkpoint_state,
                 sampler_config,
                 saved_sampler_type,
@@ -716,16 +828,20 @@ class Aspire:
             )
             if requested_n_samples is not None:
                 n_samples = requested_n_samples
-            self._load_flow_from_file(
-                path,
-                flow_path="flow",
-                required=False,
-            )
+            if path.suffix.lower() not in (".pkl", ".pickle"):
+                self._load_flow_from_file(
+                    path,
+                    flow_path="flow",
+                    required=False,
+                )
             self._set_resume_defaults(
-                checkpoint_bytes=checkpoint_bytes,
+                checkpoint=checkpoint,
                 checkpoint_state=checkpoint_state,
                 sampler_config=sampler_config,
-                saved_sampler_type=saved_sampler_type,
+                saved_sampler_type=(
+                    saved_sampler_type
+                    or getattr(self, "_last_sampler_type", None)
+                ),
                 n_samples=n_samples,
             )
             self._skip_flow_training = self.flow is not None
@@ -845,6 +961,14 @@ class Aspire:
         config = self.sampler.config_dict(**kwargs) if self.sampler else {}
         if hasattr(self, "_last_sampler_type"):
             config["sampler_type"] = self._last_sampler_type
+        call = getattr(self, "_last_sample_posterior_kwargs", {})
+        for key in (
+            "preconditioning",
+            "preconditioning_kwargs",
+            "sampler_init_kwargs",
+        ):
+            if key in call:
+                config[key] = call[key]
         recursively_save_to_h5_file(
             h5_file,
             path,
@@ -863,7 +987,18 @@ class Aspire:
         """
         if self.flow is None:
             raise ValueError("Flow has not been initialized.")
-        self.flow.save(h5_file, path=path)
+        init_args = dict(getattr(self.flow, "_init_args", {}))
+        payload = pickle.dumps(
+            {
+                "module": type(self.flow).__module__,
+                "class": type(self.flow).__qualname__,
+                "init_args": init_args,
+                "state": flow_state_dict(self.flow),
+            }
+        )
+        if path in h5_file:
+            del h5_file[path]
+        h5_file.create_dataset(path, data=list(payload), dtype="u1")
 
     def load_flow(self, h5_file: h5py.File, path="flow") -> None:
         """Load the flow from an HDF5 file.
@@ -875,11 +1010,21 @@ class Aspire:
         path : str
             The path in the HDF5 file to load the flow from.
         """
-        FlowClass, xp = get_flow_wrapper(
-            backend=self.flow_backend, flow_matching=self.flow_matching
-        )
-        logger.debug(f"Loading flow of type {FlowClass} from {path}")
-        self._flow = FlowClass.load(h5_file, path=path)
+        if isinstance(h5_file[path], h5py.Group):
+            raise ValueError(
+                "Legacy Aspire saved flows are not compatible with the "
+                "Sequince Density backend. Refit the flow and start a new "
+                "checkpoint file."
+            )
+        payload = pickle.loads(bytes(h5_file[path][()]))
+        module = importlib.import_module(payload["module"])
+        FlowClass = module
+        for part in payload["class"].split("."):
+            FlowClass = getattr(FlowClass, part)
+        init_args = dict(payload["init_args"])
+        extra_kwargs = init_args.pop("kwargs", {})
+        self._flow = FlowClass(**extra_kwargs, **init_args)
+        load_flow_state_dict(self._flow, payload["state"])
 
     def save_config_to_json(self, filename: str) -> None:
         """Save the configuration to a JSON file."""
@@ -915,9 +1060,24 @@ class Aspire:
         config_path: str,
         sampler_config_path: str = "sampler_config",
     ) -> tuple[
-        bytes | None, dict | None, dict | None, str | None, int | None, Any
+        SMCCheckpoint | None,
+        dict[str, Any] | None,
+        dict[str, Any] | None,
+        str | None,
+        int | None,
+        Any,
     ]:
-        """Load checkpoint bytes and saved resume metadata from file."""
+        """Load a native checkpoint and any saved Aspire resume metadata."""
+        if Path(file_path).suffix.lower() in (".pkl", ".pickle"):
+            checkpoint = load_checkpoint(file_path)
+            return (
+                checkpoint,
+                checkpoint.to_dict(),
+                None,
+                None,
+                len(checkpoint.state.particles),
+                array_namespace(checkpoint.state.particles),
+            )
         with AspireFile(file_path, "r") as h5_file:
             config_dict = (
                 load_from_h5_file(h5_file, config_path)
@@ -929,18 +1089,39 @@ class Aspire:
                 if sampler_config_path in h5_file
                 else None
             )
-            try:
-                checkpoint_bytes = h5_file[checkpoint_path][checkpoint_dset][
-                    ...
-                ].tobytes()
-            except Exception:
+            checkpoint_group = h5_file.get(checkpoint_path)
+            if checkpoint_group is not None and (
+                "runtime" in checkpoint_group
+                or "runtime.previous" in checkpoint_group
+            ):
+                checkpoint = SMCCheckpoint.load_hdf5(
+                    h5_file,
+                    path=checkpoint_path,
+                    dsetname="runtime",
+                )
+                checkpoint_state = checkpoint.to_dict()
+                n_samples = len(checkpoint.state.particles)
+                checkpoint_xp = array_namespace(checkpoint.state.particles)
+            else:
+                if (
+                    checkpoint_group is not None
+                    and checkpoint_dset in checkpoint_group
+                ):
+                    raise ValueError(
+                        "Legacy Aspire checkpoints are not compatible with "
+                        "the Sequince backend. Start a new sampling run."
+                    )
                 logger.warning(
-                    "Checkpoint not found at %s/%s in %s; will resume without a checkpoint.",
+                    "Checkpoint not found at %s/%s in %s; will resume "
+                    "without a checkpoint.",
                     checkpoint_path,
                     checkpoint_dset,
                     file_path,
                 )
-                checkpoint_bytes = None
+                checkpoint = None
+                checkpoint_state = None
+                n_samples = None
+                checkpoint_xp = None
 
         sampler_config = None
         saved_sampler_type = None
@@ -969,28 +1150,8 @@ class Aspire:
                 stacklevel=2,
             )
 
-        n_samples = None
-        checkpoint_state = None
-        checkpoint_xp = None
-        if checkpoint_bytes is not None:
-            try:
-                checkpoint_state = pickle.loads(checkpoint_bytes)
-                samples_saved = (
-                    checkpoint_state.get("samples")
-                    if checkpoint_state
-                    else None
-                )
-                if samples_saved is not None:
-                    n_samples = len(samples_saved)
-                    if hasattr(samples_saved, "xp"):
-                        checkpoint_xp = samples_saved.xp
-            except Exception:
-                logger.warning(
-                    "Failed to decode checkpoint; proceeding without resume state."
-                )
-
         return (
-            checkpoint_bytes,
+            checkpoint,
             checkpoint_state,
             sampler_config,
             saved_sampler_type,
@@ -1001,22 +1162,22 @@ class Aspire:
     def _set_resume_defaults(
         self,
         *,
-        checkpoint_bytes: bytes | None,
-        checkpoint_state: dict | None,
-        sampler_config: dict | None,
+        checkpoint: SMCCheckpoint | None,
+        checkpoint_state: dict[str, Any] | None,
+        sampler_config: dict[str, Any] | None,
         saved_sampler_type: str | None,
         n_samples: int | None,
         sampler: str | None = None,
-        resume_kwargs: dict | None = None,
+        resume_kwargs: dict[str, Any] | None = None,
     ) -> None:
         """Configure default resume state for future sample_posterior calls."""
-        if checkpoint_bytes is None:
+        if checkpoint is None:
             return
 
         sampler_config = sampler_config or {}
         sampler_config.pop("sampler_class", None)
 
-        self._resume_from_default = checkpoint_bytes
+        self._resume_from_default = checkpoint
         self._resume_sampler_type = (
             sampler
             or saved_sampler_type
@@ -1038,6 +1199,16 @@ class Aspire:
         if not isinstance(sample_calls, dict):
             return None
 
+        sample_kwargs = sample_calls.get("kwargs")
+        if (
+            isinstance(sample_kwargs, dict)
+            and sample_kwargs.get("n_final_samples") is not None
+        ):
+            try:
+                return int(sample_kwargs["n_final_samples"])
+            except (TypeError, ValueError):
+                return None
+
         sample_args = sample_calls.get("args")
         if hasattr(sample_args, "__len__") and not isinstance(
             sample_args, (str, bytes, dict)
@@ -1053,7 +1224,6 @@ class Aspire:
             except (TypeError, ValueError):
                 return None
 
-        sample_kwargs = sample_calls.get("kwargs")
         if isinstance(sample_kwargs, dict) and "n_samples" in sample_kwargs:
             try:
                 return int(sample_kwargs["n_samples"])
@@ -1095,8 +1265,21 @@ class Aspire:
         checkpoint_dset: str,
         flow_path: str,
         config_path: str,
-    ):
+    ) -> tuple[
+        "Aspire",
+        SMCCheckpoint | None,
+        dict[str, Any] | None,
+        dict[str, Any] | None,
+        str | None,
+        int | None,
+    ]:
         """Construct an Aspire instance, load flow, and gather checkpoint metadata from file."""
+        if Path(file_path).suffix.lower() in (".pkl", ".pickle"):
+            raise ValueError(
+                "Pickle checkpoints contain sampler state only. Resume on "
+                "an existing Aspire instance with sample_posterior("
+                "resume_from=file_path) or auto_checkpoint(resume=True)."
+            )
         with AspireFile(file_path, "r") as h5_file:
             if config_path not in h5_file:
                 raise ValueError(
@@ -1105,7 +1288,7 @@ class Aspire:
             config_dict = load_from_h5_file(h5_file, config_path)
 
         (
-            checkpoint_bytes,
+            checkpoint,
             checkpoint_state,
             sampler_config,
             saved_sampler_type,
@@ -1118,8 +1301,10 @@ class Aspire:
             config_path=config_path,
         )
 
-        sampler_config = config_dict.pop("sampler_config", None)
-        saved_sampler_type = config_dict.pop("sampler_type", None)
+        sampler_config = config_dict.pop("sampler_config", sampler_config)
+        saved_sampler_type = config_dict.pop(
+            "sampler_type", saved_sampler_type
+        )
         if isinstance(config_dict.get("xp"), str):
             config_dict["xp"] = resolve_xp(config_dict["xp"])
         config_dict["log_likelihood"] = log_likelihood
@@ -1144,7 +1329,7 @@ class Aspire:
 
         return (
             aspire,
-            checkpoint_bytes,
+            checkpoint,
             checkpoint_state,
             sampler_config,
             saved_sampler_type,

@@ -7,6 +7,7 @@ import logging
 import math
 import pickle
 import warnings
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -44,6 +45,8 @@ if TYPE_CHECKING:
     from multiprocessing import Pool
 
     from array_api_compat.common._typing import Array
+    from sequince.flows import NormalizingFlow
+    from sequince.transforms import ParticleTransform
 
     from .aspire import Aspire
     from .samples import BaseSamples
@@ -62,7 +65,9 @@ IS_NAMESPACE_FUNCTIONS = {
 }
 
 
-def get_flow_class(backend: str = "zuko", flow_matching: bool = False) -> type:
+def get_flow_class(
+    backend: str = "zuko", flow_matching: bool = False
+) -> type[NormalizingFlow]:
     """Resolve a density flow implementation by backend name."""
     from importlib.metadata import entry_points
 
@@ -97,7 +102,12 @@ def get_flow_class(backend: str = "zuko", flow_matching: bool = False) -> type:
     return FlowClass
 
 
-def _indexed_bounds(parameters, prior_bounds, *, exclude=()):
+def _indexed_bounds(
+    parameters: Sequence[str] | None,
+    prior_bounds: Mapping[str, tuple[float, float]] | None,
+    *,
+    exclude: Collection[str] | None = (),
+) -> dict[int, tuple[float, ...]]:
     if not parameters or not prior_bounds:
         return {}
     excluded = set(exclude or ())
@@ -112,16 +122,16 @@ def _indexed_bounds(parameters, prior_bounds, *, exclude=()):
 
 def build_particle_transform(
     *,
-    parameters,
-    prior_bounds,
-    periodic_parameters=None,
-    bounded_to_unbounded=True,
-    bounded_transform="logit",
-    affine_transform=True,
-    eps=1e-6,
-):
+    parameters: Sequence[str] | None,
+    prior_bounds: Mapping[str, tuple[float, float]] | None,
+    periodic_parameters: Sequence[str] | None = None,
+    bounded_to_unbounded: bool = True,
+    bounded_transform: str = "logit",
+    affine_transform: bool = True,
+    eps: float = 1e-6,
+) -> ParticleTransform:
     """Build a Sequince transform from Aspire's parameter configuration."""
-    transforms = []
+    transforms: list[ParticleTransform] = []
     periodic_parameters = periodic_parameters or []
     for parameter in periodic_parameters:
         bounds = (prior_bounds or {}).get(parameter)
@@ -816,6 +826,8 @@ def encode_for_hdf5(value: Any) -> Any:
 
 def decode_from_hdf5(value: Any) -> Any:
     """Decode a value loaded from an HDF5 file, reversing encode_for_hdf5."""
+    if isinstance(value, np.generic):
+        value = value.item()
     if isinstance(value, bytes):  # HDF5 may store strings as bytes
         value = value.decode("utf-8")
     if isinstance(value, str):
