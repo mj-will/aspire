@@ -66,6 +66,9 @@ def test_smc_returns_aspire_samples_and_history(sampler_kwargs):
     assert isinstance(samples, SMCSamples)
     assert samples.x.shape == (16, 2)
     assert samples.beta == 1.0
+    np.testing.assert_array_equal(
+        samples.x, sampler.result.final_state.particles
+    )
     assert samples.log_q.shape == (16,)
     assert samples.log_prior.shape == (16,)
     assert samples.log_likelihood.shape == (16,)

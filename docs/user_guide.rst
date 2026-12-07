@@ -164,12 +164,11 @@ reach beta one by increasing the minimum beta step. If a run stops early,
 Aspire logs a warning and returns the intermediate target with its actual
 ``samples.beta``. Resume its checkpoint to continue towards the posterior.
 
-The returned SMC population is resampled with replacement, including when the
-requested final count equals the particle count. Reducing ``n_final_samples``
-only resamples; increasing it resamples and mutates through Sequince's
-``draw_additional_samples`` helper. ``sampler_kwargs["n_final_steps"]`` controls
-that additional mutation and has no effect when reducing the count. These
-choices change RNG consumption and can introduce duplicate output particles.
+Aspire returns the equally weighted terminal SMC population directly when it
+matches the requested count. Reducing ``n_final_samples`` resamples with
+replacement. Increasing it resamples and mutates through Sequince's
+``draw_additional_samples`` helper, with the additional mutation controlled by
+``sampler_kwargs["n_final_steps"]``.
 
 The previous ``beta_tolerance`` option is accepted for compatibility but emits
 a ``DeprecationWarning`` and has no effect with the Sequince backend. Remove it

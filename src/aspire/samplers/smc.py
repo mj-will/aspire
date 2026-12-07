@@ -137,8 +137,15 @@ class SMCSampler(Sampler):
     ) -> SMCSamples:
         """Draw final samples while retaining cached target values."""
         state = result.final_state
+        n_particles = len(state.particles)
+        if n_samples == n_particles and result.context.metadata["beta"] == 1.0:
+            log_weights = state.log_weights
+            xp = array_namespace(log_weights)
+            if bool(xp.all(log_weights == log_weights[0])):
+                return self._state_to_samples(state)
+
         rng_obj = resolve_rng(rng, xp=self.xp)
-        if n_samples > len(state.particles):
+        if n_samples > n_particles:
             state, _ = draw_additional_samples(
                 result=result,
                 rng=rng_obj,
@@ -152,7 +159,7 @@ class SMCSampler(Sampler):
             return self._state_to_samples(state)
 
         indices = rng_obj.choice(
-            len(state.particles),
+            n_particles,
             size=n_samples,
             replace=True,
             p=state.weights,
@@ -217,9 +224,10 @@ class SMCSampler(Sampler):
         target_efficiency_rate : float, optional
             Exponent for a beta-dependent target efficiency. Default is 1.0.
         n_final_samples : int or None, optional
-            Number of returned samples; None uses ``n_samples``. The final
-            population is resampled with replacement. Increasing its size
-            also applies additional mutation moves.
+            Number of returned samples; None uses ``n_samples``. An equally
+            weighted terminal population of that size is returned directly.
+            Otherwise, resample with replacement and apply additional
+            mutation moves if increasing the population size.
         sampler_kwargs : dict[str, Any] or None, optional
             Mutation options forwarded to Sequince. ``n_steps`` (or
             ``nsteps``) sets mutation steps per SMC iteration, defaulting to

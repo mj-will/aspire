@@ -30,8 +30,9 @@ and release versions follow [PEP 440](https://peps.python.org/pep-0440/).
   for saving and resuming SMC/MCMC runs.
 - Treat periodic parameters as ordinary coordinates in flow preconditioning,
   using the same bounded and affine transforms as other parameters.
-- Resample final SMC populations, with additional mutation only when increasing
-  the final sample count.
+- Return an equally weighted terminal SMC population directly when its size
+  matches the requested count. Resampling for a different count uses additional
+  mutation only when increasing the count.
 
 ### Removed
 
