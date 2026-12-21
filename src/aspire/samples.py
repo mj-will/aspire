@@ -5,7 +5,8 @@ import logging
 import math
 from copy import deepcopy
 from dataclasses import dataclass, field, fields
-from typing import TYPE_CHECKING, Any, Callable, ClassVar
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 
 import numpy as np
 from array_api_compat import (
@@ -31,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     import pandas as pd
+    from sequince.state import ParticleState
 
 
 @dataclass
@@ -56,7 +58,7 @@ class BaseSamples:
 
     If None, the default dtype for the array namespace will be used.
     """
-    xp: Callable | None = None
+    xp: ModuleType | None = None
     """
     The array namespace to use for the samples.
 
@@ -324,7 +326,7 @@ class BaseSamples:
     def __len__(self):
         return len(self.x)
 
-    def __getitem__(self, idx) -> BaseSamples:
+    def __getitem__(self, idx) -> Self:
         return self.__class__(
             x=self.x[idx],
             log_likelihood=self.log_likelihood[idx]
@@ -369,6 +371,41 @@ class BaseSamples:
             parameters=samples[0].parameters,
             dtype=samples[0].dtype,
         )
+
+    @classmethod
+    def from_state(cls, state: ParticleState, **kwargs: Any) -> Self:
+        """Create samples from a Sequince particle state and cached densities.
+
+        Parameters
+        ----------
+        state : ParticleState
+            Particle population. Cached ``log_prior``, ``log_likelihood``,
+            and ``log_proposal`` components populate the corresponding sample
+            fields; missing components remain None. No target is evaluated.
+        **kwargs : Any
+            Constructor overrides, including parameter names, array namespace,
+            dtype, and device. The state namespace and dtype are used by default.
+
+        Returns
+        -------
+        Self
+            Sample container of the requested class. ``Samples`` computes
+            importance weights and evidence from cached densities when all
+            are present; it does not copy the state's SMC weights.
+        """
+        components = (
+            state.evaluation.components if state.evaluation is not None else {}
+        )
+        arguments = {
+            "x": state.particles,
+            "log_prior": components.get("log_prior"),
+            "log_likelihood": components.get("log_likelihood"),
+            "log_q": components.get("log_proposal"),
+            "xp": array_namespace(state.particles),
+            "dtype": state.particles.dtype,
+            **kwargs,
+        }
+        return cls(**arguments)
 
     @classmethod
     def from_samples(cls, samples: BaseSamples, **kwargs) -> BaseSamples:
@@ -1213,6 +1250,31 @@ class SMCSamples(BaseSamples):
     """Log evidence estimate for the current samples."""
     log_evidence_error: float | None = None
     """Log evidence error estimate for the current samples."""
+
+    @classmethod
+    def from_state(cls, state: ParticleState, **kwargs: Any) -> Self:
+        """Create samples with cached densities, beta, and cumulative evidence.
+
+        Parameters
+        ----------
+        state : ParticleState
+            Source particles, cached density components, and SMC metadata.
+        **kwargs : Any
+            Constructor overrides as in :meth:`BaseSamples.from_state`.
+            Beta and log evidence default to the state values; beta remains
+            None if absent from metadata. Evidence uncertainty is not inferred
+            from a single state.
+
+        Returns
+        -------
+        Self
+            SMC samples without additional target evaluations or resampling.
+            Native SMC weights are not stored by this container.
+        """
+        beta = state.metadata.get("beta")
+        kwargs.setdefault("beta", None if beta is None else float(beta))
+        kwargs.setdefault("log_evidence", float(state.log_evidence))
+        return super().from_state(state, **kwargs)
 
     def log_p_t(self, beta):
         log_p_T = self.log_likelihood + self.log_prior

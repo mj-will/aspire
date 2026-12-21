@@ -94,6 +94,7 @@ def test_get_flow_class_unknown_backend(
         {"angle": (0.0, np_xp.nan)},
         {"angle": (0.0,)},
     ],
+    ids=lambda value: value,
 )
 def test_particle_transform_requires_finite_periodic_bounds(
     prior_bounds: dict[str, tuple[float, ...]] | None,
