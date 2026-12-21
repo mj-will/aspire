@@ -39,6 +39,7 @@ from sequince.transforms import (
     IdentityTransform,
     LogitMapping,
     PeriodicBoundaryTransform,
+    ProbitMapping,
 )
 
 if TYPE_CHECKING:
@@ -155,10 +156,11 @@ def build_particle_transform(
         transforms.append(PeriodicBoundaryTransform(periodic_bounds))
 
     if bounded_to_unbounded:
-        if bounded_transform != "logit":
-            raise ValueError(
-                "Sequince bounded transforms currently support only 'logit'."
-            )
+        mapping_class = {"logit": LogitMapping, "probit": ProbitMapping}.get(
+            bounded_transform
+        )
+        if mapping_class is None:
+            raise ValueError("Bounded transform must be 'logit' or 'probit'.")
         bounded = _indexed_bounds(
             parameters,
             prior_bounds,
@@ -166,7 +168,9 @@ def build_particle_transform(
         )
         if bounded:
             transforms.append(
-                BoundedToUnboundedTransform(bounded, mapping=LogitMapping(eps))
+                BoundedToUnboundedTransform(
+                    bounded, mapping=mapping_class(eps)
+                )
             )
 
     if affine_transform:

@@ -138,17 +138,23 @@ def test_particle_transform_wraps_periodic_coordinates(xp: Any) -> None:
     assert bool(xp.all(xp.abs(transformed - expected) < 1e-7))
 
 
-def test_bounded_transform_preserves_custom_epsilon(xp: Any) -> None:
+@pytest.mark.parametrize(
+    ("bounded_transform", "limit"),
+    [("logit", 4.59511985013459), ("probit", 2.32634787404084)],
+)
+def test_bounded_transform_preserves_custom_epsilon(
+    xp: Any, bounded_transform: str, limit: float
+) -> None:
     transform = build_particle_transform(
         parameters=["x"],
         prior_bounds={"x": (0.0, 1.0)},
+        bounded_transform=bounded_transform,
         affine_transform=False,
         eps=0.01,
     )
     particles = xp.asarray([[0.0], [0.5], [1.0]], dtype=xp.float64)
     transformed, log_det, auxiliary = transform.forward(particles)
-    limit = xp.log(xp.asarray(99.0, dtype=xp.float64))
-    expected = xp.reshape(xp.stack((-limit, limit * 0, limit)), (3, 1))
+    expected = xp.asarray([[-limit], [0.0], [limit]], dtype=xp.float64)
     assert bool(xp.all(xp.abs(transformed - expected) < 1e-10))
 
     restored, inverse_log_det = transform.inverse(
