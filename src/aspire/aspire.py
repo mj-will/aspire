@@ -62,7 +62,7 @@ class Aspire:
         Whether to transform bounded parameters to unbounded ones.
     bounded_transform : str
         The transformation to use for bounded parameters. Options are
-        'logit', 'exp', or 'tanh'.
+        'logit' (default) and 'probit'.
     device : str | None
         The device to use for the flow. If None, the default device will be
         used. This is only used when using the PyTorch backend.
